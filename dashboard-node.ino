@@ -67,6 +67,11 @@
 #define BUZZER_DURATION_MS   2000     // Buzzer on-time in ms
 #define BUTTON_DEBOUNCE_MS   30       // Debounce window
 
+// Safe to drive check
+#define BYTE_RELAY_STATUS            1
+#define BIT_MPI_SIGNAL_STATUS        4
+#define BIT_IS_CHARGING_INPUT_STATUS 7 
+
 // ---------------------------------------------------------------------------
 // Globals — SD logging
 // ---------------------------------------------------------------------------
@@ -92,6 +97,10 @@ uint32_t buzzerStartMs  = 0;
 bool     lastButtonState   = HIGH;   // pull-up -> idle HIGH
 bool  debouncedButtonState = HIGH; // pull-up -> idle HIGH
 uint32_t    lastButtonChange  = 0;
+
+// Ready to drive states
+bool readyToDrive = false;
+bool safeToDrive = false;
 
 // Timers and stats
 static uint32_t lastHeartbeat  = 0;
@@ -215,7 +224,7 @@ void sendRTDFrame() {
   msg.len = 8;
   msg.ext = true;
 
-  msg.data[0] = 0x01;  // Drive enable = TRUE (1)
+  msg.data[0] = readyToDrive ? 0x01 : 0x00;  // Drive enable only if ready to drive
   msg.data[1] = 0xFF;
   msg.data[2] = 0xFF;
   msg.data[3] = 0xFF;
@@ -231,18 +240,21 @@ void sendRTDFrame() {
 }
 
 // Kick off a non-blocking RTD burst + buzzer on button press.
-void startRTDBurst() {
+void startRTDBurst(bool rtd) {
   Serial.println("[RTD] Button pressed — starting RTD burst + buzzer.");
-
+  // set new state
+  readyToDrive = rtd;
   // Begin RTD burst
   rtdBurstRemaining = RTD_BURST_COUNT;
   rtdBurstLastSent  = millis() - RTD_BURST_INTERVAL; // fire first frame immediately
   rtdBurstActive    = true;
 
   // Start buzzer
-  digitalWrite(PIN_BUZZER, HIGH);
-  buzzerStartMs  = millis();
-  buzzerActive   = true;
+  if (rtd) {
+    digitalWrite(PIN_BUZZER, HIGH);
+    buzzerStartMs  = millis();
+    buzzerActive   = true;
+  }
 }
 
 // Call every loop iteration to advance the non-blocking RTD burst.
@@ -291,8 +303,8 @@ void pollButton() {
 
       // 4. Trigger the burst ONLY on the falling edge (HIGH -> LOW)
       if (debouncedButtonState == LOW) {
-        if (!rtdBurstActive && !buzzerActive) {
-          startRTDBurst();
+        if (!rtdBurstActive && !buzzerActive && safeToDrive) {
+          startRTDBurst(true);
         }
       }
     }
@@ -300,6 +312,23 @@ void pollButton() {
   
   // Save the raw reading for the next loop's noise check
   lastButtonState = rawState;
+}
+
+// Function to handle specific processing for certain CAN messages
+void processSpecialMessages(const CANMessage &msg) {
+  switch (msg.id) {
+    // verify special safety bits
+    case 0x60: {
+      bool newSafeToDrive = (msg.data[BYTE_RELAY_STATUS] & (1 << BIT_MPI_SIGNAL_STATUS)) && !(msg.data[BYTE_RELAY_STATUS] & (1 << BIT_IS_CHARGING_INPUT_STATUS));
+      if (!newSafeToDrive && newSafeToDrive != safeToDrive) {
+        startRTDBurst(false);
+      }
+      safeToDrive = newSafeToDrive;
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +409,8 @@ void loop() {
   CANMessage msg;
   while (ACAN_T4::can2.receive(msg)) {
     framesReceived++;
-
+    // extract data from CAN if needed
+    processSpecialMessages(msg);
     // 1. Log to SD card in CRTD format
     logFrameCRTD(msg);
 
