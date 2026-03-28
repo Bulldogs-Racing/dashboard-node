@@ -40,36 +40,41 @@
 #define CAN_BITRATE          500000   // 500 kbit/s
 #define I2C_BUS              Wire2    // SDA2/SCL2 on Teensy 4.1
 #define I2C_CLOCK            100000   // 100 kHz (slow for ESP32)
+#define I2C_TIMEOUT          5000     // Timeout to prevent hangs (ms)
 #define I2C_SLAVE_ADDR       0x08     // Must match ESP32 slave address
+#define PIN_SCL              24       // SCL2
 
 #define HEARTBEAT_MS         2000     // Heartbeat print interval (ms)
+#define ESP32_INIT_DELAY     3000     // Delay program start to wait for ESP32 to initialize (ms)
 
 // I2C frame
 #define I2C_FRAME_SIZE       18       // bytes per encoded CAN frame (with timestamp)
-
+#define I2C_RETRY_DELAY      100      // how long to wait before sending on i2c again when transmit fails (ms). This prevents the whole node hanging when there are I2C errors. 
 // SD / CRTD logging
-#define CAN_BUS_NUM          2        // CRTD bus label
+#define CAN_BUS_NUM          1        // CRTD bus label
 #define SD_FLUSH_INTERVAL_MS 200      // How often to flush the SD file
 
 // Ready-To-Drive
-#define READY_MSG_ID         0x07FE   // CAN ID for RTD signal (standard frame)
+#define PKT_DRIVE_ENABLE 0x0C        // Drive Enable command
+#define INVERTER_NODE_ID 44          // Inverter S/N: IP000544, CAN ID: 44
+#define CAN_ID_DRIVE_ENABLE ((PKT_DRIVE_ENABLE << 8) | INVERTER_NODE_ID)
 #define RTD_BURST_COUNT      5        // How many RTD frames to send per button press
 #define RTD_BURST_INTERVAL   50       // ms between each RTD frame in the burst
 
 // Button & buzzer
 #define PIN_BUTTON           27        // Active LOW with internal pull-up
 #define PIN_BUZZER           28        // Active HIGH
-#define BUZZER_DURATION_MS   3000     // Buzzer on-time in ms
-#define BUTTON_DEBOUNCE_MS   50       // Debounce window
+#define BUZZER_DURATION_MS   2000     // Buzzer on-time in ms
+#define BUTTON_DEBOUNCE_MS   30       // Debounce window
 
 // ---------------------------------------------------------------------------
 // Globals — SD logging
 // ---------------------------------------------------------------------------
 File     logFile;
 bool     sdLogging    = false;
-uint32_t recordCount  = 0;
-uint32_t lastFlush    = 0;
-uint32_t startMicros  = 0;
+static uint32_t recordCount  = 0;
+static uint32_t lastFlush    = 0;
+static uint32_t startMicros  = 0;
 
 // ---------------------------------------------------------------------------
 // Globals — RTD / buzzer
@@ -84,8 +89,16 @@ bool     buzzerActive   = false;
 uint32_t buzzerStartMs  = 0;
 
 // Button debounce
-bool     lastButtonState   = HIGH;   // pull-up → idle HIGH
-uint32_t lastButtonChange  = 0;
+bool     lastButtonState   = HIGH;   // pull-up -> idle HIGH
+bool  debouncedButtonState = HIGH; // pull-up -> idle HIGH
+uint32_t    lastButtonChange  = 0;
+
+// Timers and stats
+static uint32_t lastHeartbeat  = 0;
+static uint32_t framesReceived = 0;
+static uint32_t framesSent     = 0;
+static uint32_t i2cErrors      = 0;
+static uint32_t lastI2CRetry   = -I2C_RETRY_DELAY; // force to start immediately
 
 // ---------------------------------------------------------------------------
 // SD helpers
@@ -151,17 +164,22 @@ void logFrameCRTD(const CANMessage &msg) {
 
   logFile.println(line);
   recordCount++;
-
-  // Periodic flush
-  if (millis() - lastFlush > SD_FLUSH_INTERVAL_MS) {
-    logFile.flush();
-    lastFlush = millis();
-  }
 }
 
 // ---------------------------------------------------------------------------
 // I2C helpers
 // ---------------------------------------------------------------------------
+
+void recoverI2CBus() {
+  pinMode(PIN_SCL, OUTPUT);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(PIN_SCL, HIGH);
+    delayMicroseconds(5);
+    digitalWrite(PIN_SCL, LOW);
+    delayMicroseconds(5);
+  }
+  pinMode(PIN_SCL, INPUT); // Hand back to Wire library
+}
 
 uint8_t encodeCAN(const CANMessage &msg, uint8_t *buf, uint32_t timestamp) {
   buf[0]  = (msg.ext ? 0x01 : 0x00) | (msg.rtr ? 0x02 : 0x00);
@@ -193,11 +211,18 @@ uint8_t sendFrameI2C(const uint8_t *buf, uint8_t len) {
 // Build and send one RTD CAN frame.
 void sendRTDFrame() {
   CANMessage msg;
-  msg.id  = READY_MSG_ID;
-  msg.len = 1;
-  msg.ext = false;         // Standard 11-bit frame
-  msg.rtr = false;
-  msg.data[0] = 0x01;
+  msg.id = CAN_ID_DRIVE_ENABLE;
+  msg.len = 8;
+  msg.ext = true;
+
+  msg.data[0] = 0x01;  // Drive enable = TRUE (1)
+  msg.data[1] = 0xFF;
+  msg.data[2] = 0xFF;
+  msg.data[3] = 0xFF;
+  msg.data[4] = 0xFF;
+  msg.data[5] = 0xFF;
+  msg.data[6] = 0xFF;
+  msg.data[7] = 0xFF;
 
   bool sent = ACAN_T4::can2.tryToSend(msg);
 
@@ -250,25 +275,31 @@ void updateBuzzer() {
 // Triggers only on the falling edge (idle HIGH → pressed LOW).
 // ---------------------------------------------------------------------------
 void pollButton() {
-  bool currentState = digitalRead(PIN_BUTTON);
+  bool rawState = digitalRead(PIN_BUTTON);
 
-  if (currentState != lastButtonState) {
+  // 1. If the switch changed (noise or actual press), reset the timer
+  if (rawState != lastButtonState) {
     lastButtonChange = millis();
   }
 
+  // 2. If the state has been stable longer than the debounce window...
   if ((millis() - lastButtonChange) >= BUTTON_DEBOUNCE_MS) {
-    // Stable state — detect falling edge (HIGH → LOW = press)
-    if (currentState == LOW && lastButtonState == HIGH) {
-      // Only allow a new burst if neither a burst nor the buzzer is already running
-      if (!rtdBurstActive && !buzzerActive) {
-        startRTDBurst();
+    
+    // 3. And if that stable state is DIFFERENT from our accepted debounced state...
+    if (rawState != debouncedButtonState) {
+      debouncedButtonState = rawState; // Accept the new stable state
+
+      // 4. Trigger the burst ONLY on the falling edge (HIGH -> LOW)
+      if (debouncedButtonState == LOW) {
+        if (!rtdBurstActive && !buzzerActive) {
+          startRTDBurst();
+        }
       }
     }
-    lastButtonState = currentState; // only update after debounce settles
   }
-
-  // Always keep lastButtonState tracking the raw pin for edge detection
-  lastButtonState = currentState;
+  
+  // Save the raw reading for the next loop's noise check
+  lastButtonState = rawState;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +313,8 @@ void setup() {
 
   Serial.begin(115200);
   uint32_t t0 = millis();
-  while (!Serial && (millis() - t0 < 3000)) {
+  // wait for esp to initialize
+  while ((millis() - t0 < ESP32_INIT_DELAY)) {
     delay(50);
     digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
   }
@@ -290,8 +322,10 @@ void setup() {
   Serial.println("\n=== Teensy 4.1  CAN2 → I2C + SD Logger + RTD ===");
 
   // --- I2C init ---
+  recoverI2CBus();
   I2C_BUS.begin();
   I2C_BUS.setClock(I2C_CLOCK);
+  I2C_BUS.setTimeout(I2C_TIMEOUT); // 5ms timeout prevents hangs if radio dies
   Serial.print("I2C (Wire2) @ ");
   Serial.print(I2C_CLOCK / 1000);
   Serial.print(" kHz, slave 0x");
@@ -336,10 +370,6 @@ void setup() {
 // Main loop
 // ---------------------------------------------------------------------------
 void loop() {
-  static uint32_t lastHeartbeat  = 0;
-  static uint32_t framesReceived = 0;
-  static uint32_t framesSent     = 0;
-  static uint32_t i2cErrors      = 0;
 
   // ---- Button / RTD / buzzer (non-blocking) ----
   pollButton();
@@ -354,20 +384,29 @@ void loop() {
     // 1. Log to SD card in CRTD format
     logFrameCRTD(msg);
 
-    // 2. Forward over I2C to radio module (original logic, untouched)
-    uint8_t buf[I2C_FRAME_SIZE];
-    encodeCAN(msg, buf, millis());
-    uint8_t result = sendFrameI2C(buf, I2C_FRAME_SIZE);
+    // 2. Forward over I2C to radio module only if no recent i2c error
+    if (millis() - lastI2CRetry > I2C_RETRY_DELAY) {
+      uint8_t buf[I2C_FRAME_SIZE];
+      encodeCAN(msg, buf, millis());
+      uint8_t result = sendFrameI2C(buf, I2C_FRAME_SIZE);
 
-    if (result == 0) {
-      framesSent++;
-    } else {
-      i2cErrors++;
-      Serial.print("[I2C ERR] code=");
-      Serial.print(result);
-      Serial.print("  CAN ID=0x");
-      Serial.println(msg.id, HEX);
+      if (result == 0) {
+        framesSent++;
+      } else {
+        i2cErrors++;
+        lastI2CRetry = millis();
+        Serial.print("[I2C ERR] code=");
+        Serial.print(result);
+        Serial.print("  CAN ID=0x");
+        Serial.println(msg.id, HEX);
+      }
     }
+  }
+
+  // Background: Flush SD card periodically
+  if (sdLogging && (millis() - lastFlush > SD_FLUSH_INTERVAL_MS)) {
+    logFile.flush();
+    lastFlush = millis();
   }
 
   // ---- Heartbeat / stats ----
