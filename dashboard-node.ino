@@ -107,7 +107,7 @@ static uint32_t lastHeartbeat  = 0;
 static uint32_t framesReceived = 0;
 static uint32_t framesSent     = 0;
 static uint32_t i2cErrors      = 0;
-static uint32_t lastI2CRetry   = -I2C_RETRY_DELAY; // force to start immediately
+static uint32_t lastI2CRetry   = 0;
 
 // ---------------------------------------------------------------------------
 // SD helpers
