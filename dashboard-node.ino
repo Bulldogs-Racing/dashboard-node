@@ -33,6 +33,7 @@
 #include <Wire.h>
 #include <SD.h>
 #include <SPI.h>
+#include <FastLED.h>
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -72,6 +73,23 @@
 #define BIT_MPI_SIGNAL_STATUS        4
 #define BIT_IS_CHARGING_INPUT_STATUS 7 
 
+//LED details
+#define NUM_LEDS    20
+#define LED_PIN    26      // A12 on Teensy 4.1
+#define LED_TYPE    WS2812B
+#define COLOR_ORDER GRB
+
+CRGB leds[NUM_LEDS];
+
+// ERPM details
+#define MAX_ERPM      55000 
+#define INVERTER_ID   44     // 0x2C
+#define ERPM_PACKET   0x20   
+
+// Orion BMS Settings (Standard 11-bit IDs)
+#define BMS_CAN_ID    0x62   
+#define SOC_BYTE      2    
+
 // ---------------------------------------------------------------------------
 // Globals — SD logging
 // ---------------------------------------------------------------------------
@@ -80,6 +98,7 @@ bool     sdLogging    = false;
 static uint32_t recordCount  = 0;
 static uint32_t lastFlush    = 0;
 static uint32_t startMicros  = 0;
+
 
 // ---------------------------------------------------------------------------
 // Globals — RTD / buzzer
@@ -108,6 +127,10 @@ static uint32_t framesReceived = 0;
 static uint32_t framesSent     = 0;
 static uint32_t i2cErrors      = 0;
 static uint32_t lastI2CRetry   = 0;
+
+int32_t current_erpm = 0;
+float current_soc = 0.0;
+bool ledsNeedUpdate = false;     
 
 // ---------------------------------------------------------------------------
 // SD helpers
@@ -238,6 +261,41 @@ void sendRTDFrame() {
   Serial.print("[RTD] frame sent: ");
   Serial.println(sent ? "OK" : "FAILED (TX queue full)");
 }
+//Updates led strip
+void updateDash() {
+  
+  // --- 1. CALCULATE LENGTH (Battery SOC) ---
+  int ledsToLight = map(current_soc, 0, 100, 0, NUM_LEDS);
+
+  if (ledsToLight > NUM_LEDS) ledsToLight = NUM_LEDS;
+  if (ledsToLight < 0) ledsToLight = 0;
+
+
+  // --- 2. CALCULATE COLOR (Smooth Gradient) ---
+  if (current_erpm < 0) current_erpm = -current_erpm; 
+  
+  // Cap the ERPM so the math doesn't overflow if the wheels spin up past 55,000
+  int32_t clamped_erpm = current_erpm;
+  if (clamped_erpm > MAX_ERPM) clamped_erpm = MAX_ERPM;
+
+  // Convert the 0-55000 ERPM range to a 0-255 ratio
+  uint8_t blendRatio = map(clamped_erpm, 0, MAX_ERPM, 0, 255);
+
+  // Blend Red into Green seamlessly
+  CRGB speedColor = blend(CRGB::Red, CRGB::Green, blendRatio);
+
+
+  // --- 3. DRAW TO HARDWARE ---
+  for(int i = 0; i < NUM_LEDS; i++) {
+    if (i < ledsToLight) {
+      leds[i] = speedColor;         
+    } else {
+      leds[i] = CRGB::Black;        
+    }
+  }
+  
+  FastLED.show();
+}
 
 // Kick off a non-blocking RTD burst + buzzer on button press.
 void startRTDBurst(bool rtd) {
@@ -316,6 +374,22 @@ void pollButton() {
 
 // Function to handle specific processing for certain CAN messages
 void processSpecialMessages(const CANMessage &msg) {
+  if (msg.ext) {
+    uint8_t controller_id = msg.id & 0xFF; 
+    uint8_t packet_id = (msg.id >> 8) & 0xFF;
+
+    if (controller_id == INVERTER_ID && packet_id == ERPM_PACKET) {
+      int32_t erpm_big_endian;
+      memcpy(&erpm_big_endian, msg.data, 4); 
+      current_erpm = __builtin_bswap32(erpm_big_endian);
+      ledsNeedUpdate = true; // Flag to draw lights safely
+    }
+  } else {
+    if (msg.id == BMS_CAN_ID) {
+      current_soc = msg.data[SOC_BYTE] * 0.5;
+      ledsNeedUpdate = true;
+    }
+  }
   switch (msg.id) {
     // verify special safety bits
     case 0x60: {
@@ -339,6 +413,13 @@ void setup() {
   pinMode(PIN_BUTTON,  INPUT_PULLUP);
   pinMode(PIN_BUZZER,  OUTPUT);
   digitalWrite(PIN_BUZZER, LOW);
+
+    // Initialize LED Strip
+  FastLED.addLeds<LED_TYPE, LED_PIN, COLOR_ORDER>(leds, NUM_LEDS);
+  FastLED.setMaxPowerInVoltsAndMilliamps(5, 1000); 
+  FastLED.clear(); 
+  FastLED.show();
+  
 
   Serial.begin(115200);
   uint32_t t0 = millis();
@@ -432,6 +513,10 @@ void loop() {
       }
     }
   }
+  if (ledsNeedUpdate) {
+    updateDash();
+    ledsNeedUpdate = false; 
+  }
 
   // Background: Flush SD card periodically
   if (sdLogging && (millis() - lastFlush > SD_FLUSH_INTERVAL_MS)) {
@@ -448,7 +533,11 @@ void loop() {
     Serial.print("  I2C errors: ");
     Serial.print(i2cErrors);
     Serial.print("  SD frames: ");
-    Serial.println(recordCount);
+    Serial.print(recordCount);
+    Serial.print(" | Battery: ");
+    Serial.print(current_soc);
+    Serial.print("% | ERPM: ");
+    Serial.print(current_erpm);
     lastHeartbeat = millis();
     digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
   }
